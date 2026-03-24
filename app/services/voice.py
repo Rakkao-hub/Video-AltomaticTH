@@ -7,9 +7,38 @@ from xml.sax.saxutils import unescape
 
 import edge_tts
 import requests
-from edge_tts import SubMaker, submaker
-from edge_tts.submaker import mktimestamp
 from loguru import logger
+
+
+class CompatSubMaker:
+    """Compatibility shim mimicking the old edge_tts 6.x SubMaker API."""
+
+    def __init__(self):
+        self.subs = []
+        self.offset = []
+
+    def create_sub(self, time_tuple, text):
+        offset, duration = time_tuple
+        self.subs.append(text)
+        self.offset.append((offset, offset + duration))
+
+
+# Keep submaker module reference for isinstance checks
+class _FakeSubmakerModule:
+    SubMaker = CompatSubMaker
+
+
+submaker = _FakeSubmakerModule()
+SubMaker = CompatSubMaker
+
+
+def mktimestamp(t: int) -> str:
+    """Convert 100ns units to SRT timestamp format HH:MM:SS.mmm"""
+    t_sec = t / 10_000_000
+    hours = int(t_sec // 3600)
+    minutes = int((t_sec % 3600) // 60)
+    seconds = t_sec % 60
+    return f"{hours:02d}:{minutes:02d}:{seconds:06.3f}"
 from moviepy.video.tools import subtitles
 from moviepy.audio.io.AudioFileClip import AudioFileClip
 
@@ -53,20 +82,35 @@ def get_gemini_voices() -> list[str]:
     # Gemini TTS支持的语音列表
     voices_with_gender = [
         ("Zephyr", "Female"),
-        ("Puck", "Male"), 
+        ("Puck", "Male"),
         ("Charon", "Male"),
         ("Kore", "Female"),
         ("Fenrir", "Male"),
         ("Aoede", "Female"),
-        ("Thalia", "Female"),
-        ("Sage", "Male"),
-        ("Echo", "Female"),
-        ("Harmony", "Female"),
-        ("Lux", "Female"),
-        ("Nova", "Female"),
-        ("Vale", "Male"),
-        ("Orion", "Male"),
-        ("Atlas", "Male"),
+        ("Leda", "Female"),
+        ("Orus", "Male"),
+        ("Achernar", "Female"),
+        ("Achird", "Male"),
+        ("Algenib", "Male"),
+        ("Algieba", "Female"),
+        ("Alnilam", "Male"),
+        ("Autonoe", "Female"),
+        ("Callirrhoe", "Female"),
+        ("Despina", "Female"),
+        ("Enceladus", "Male"),
+        ("Erinome", "Female"),
+        ("Gacrux", "Female"),
+        ("Iapetus", "Male"),
+        ("Laomedeia", "Female"),
+        ("Pulcherrima", "Female"),
+        ("Rasalgethi", "Male"),
+        ("Sadachbia", "Male"),
+        ("Sadaltager", "Male"),
+        ("Schedar", "Female"),
+        ("Sulafat", "Female"),
+        ("Umbriel", "Male"),
+        ("Vindemiatrix", "Female"),
+        ("Zubenelgenubi", "Male"),
     ]
     
     # 添加gemini:前缀，并格式化为显示名称
@@ -1116,6 +1160,134 @@ def is_gemini_voice(voice_name: str):
     return voice_name.startswith("gemini:")
 
 
+def is_elevenlabs_voice(voice_name: str):
+    """Check if voice is an ElevenLabs voice."""
+    return voice_name.startswith("elevenlabs:")
+
+
+def get_elevenlabs_voices() -> list[str]:
+    """
+    Fetch available voices from ElevenLabs API.
+    Only returns premade + user-owned voices (cloned/generated/professional)
+    which work on free and paid plans. Library voices require a paid plan.
+    Format: ["elevenlabs:voice_id:display_name-Gender", ...]
+    """
+    from app.config import config as cfg
+
+    # ElevenLabs premade voices — available on ALL plans including free
+    premade_voices = [
+        ("21m00Tcm4TlvDq8ikWAM", "Rachel", "Female"),
+        ("AZnzlk1XvdvUeBnXmlld", "Domi", "Female"),
+        ("EXAVITQu4vr4xnSDxMaL", "Bella", "Female"),
+        ("ErXwobaYiN019PkySvjV", "Antoni", "Male"),
+        ("MF3mGyEYCl7XYWbV9V6O", "Elli", "Female"),
+        ("TxGEqnHWrfWFTfGW9XjX", "Josh", "Male"),
+        ("VR6AewLTigWG4xSOukaG", "Arnold", "Male"),
+        ("pNInz6obpgDQGcFmaJgB", "Adam", "Male"),
+    ]
+
+    api_key = cfg.elevenlabs.get("api_key", "")
+    if api_key:
+        try:
+            resp = requests.get(
+                "https://api.elevenlabs.io/v1/voices",
+                headers={"xi-api-key": api_key},
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                voices = []
+                for v in data.get("voices", []):
+                    # Only include premade and user-owned voices (not library voices)
+                    category = v.get("category", "")
+                    if category not in ("premade", "cloned", "generated", "professional"):
+                        continue
+                    vid = v.get("voice_id", "")
+                    name = v.get("name", "Unknown")
+                    labels = v.get("labels", {})
+                    gender = labels.get("gender", "").capitalize() or "Unknown"
+                    voices.append(f"elevenlabs:{vid}:{name}-{gender}")
+                if voices:
+                    logger.info(f"ElevenLabs: loaded {len(voices)} voices from API")
+                    return voices
+        except Exception as e:
+            logger.warning(f"Failed to fetch ElevenLabs voices from API: {e}")
+
+    return [f"elevenlabs:{vid}:{name}-{gender}" for vid, name, gender in premade_voices]
+
+
+def elevenlabs_tts(
+    text: str,
+    voice_id: str,
+    voice_rate: float,
+    voice_file: str,
+    voice_volume: float = 1.0,
+) -> Union[SubMaker, None]:
+    """Generate speech using ElevenLabs TTS API."""
+    from app.config import config as cfg
+
+    text = text.strip()
+    api_key = cfg.elevenlabs.get("api_key", "")
+
+    if not api_key:
+        logger.error("ElevenLabs API key is not set")
+        return None
+
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+    headers = {
+        "xi-api-key": api_key,
+        "Content-Type": "application/json",
+        "Accept": "audio/mpeg",
+    }
+    # stability/similarity_boost: ElevenLabs defaults; speed maps voice_rate
+    payload = {
+        "text": text,
+        "model_id": "eleven_v3",
+        "voice_settings": {
+            "stability": 0.5,
+            "similarity_boost": 0.75,
+            "speed": max(0.7, min(1.2, voice_rate)),
+        },
+    }
+
+    for attempt in range(3):
+        try:
+            logger.info(f"ElevenLabs TTS start, voice_id: {voice_id}, try: {attempt + 1}")
+            response = requests.post(url, json=payload, headers=headers, timeout=(30, 120))
+
+            if response.status_code == 200:
+                with open(voice_file, "wb") as f:
+                    f.write(response.content)
+
+                sub_maker = SubMaker()
+                try:
+                    audio_clip = AudioFileClip(voice_file)
+                    audio_duration = audio_clip.duration
+                    audio_clip.close()
+                    audio_duration_100ns = int(audio_duration * 10_000_000)
+
+                    chunks = _split_text_into_chunks(text, max_chars=25)
+                    if not chunks:
+                        chunks = [text]
+                    timed = _distribute_timing(chunks, 0, audio_duration_100ns)
+                    for start, end, chunk_text in timed:
+                        sub_maker.subs.append(chunk_text)
+                        sub_maker.offset.append((start, end))
+                except Exception as e:
+                    logger.warning(f"ElevenLabs subtitle creation failed: {e}")
+                    sub_maker.subs = [text]
+                    sub_maker.offset = [(0, 100_000_000)]
+
+                logger.success(f"ElevenLabs TTS succeeded: {voice_file}")
+                return sub_maker
+            else:
+                logger.error(f"ElevenLabs TTS failed ({response.status_code}): {response.text}")
+        except Exception as e:
+            logger.error(f"ElevenLabs TTS error: {e}")
+
+    return None
+
+
 def tts(
     text: str,
     voice_name: str,
@@ -1154,6 +1326,15 @@ def tts(
         else:
             logger.error(f"Invalid gemini voice name format: {voice_name}")
             return None
+    elif is_elevenlabs_voice(voice_name):
+        # Format: elevenlabs:voice_id:display_name-Gender
+        parts = voice_name.split(":")
+        if len(parts) >= 2:
+            voice_id = parts[1]
+            return elevenlabs_tts(text, voice_id, voice_rate, voice_file, voice_volume)
+        else:
+            logger.error(f"Invalid ElevenLabs voice name format: {voice_name}")
+            return None
     return azure_tts_v1(text, voice_name, voice_rate, voice_file)
 
 
@@ -1177,14 +1358,14 @@ def azure_tts_v1(
         try:
             logger.info(f"start, voice name: {voice_name}, try: {i + 1}")
 
-            async def _do() -> SubMaker:
+            async def _do() -> CompatSubMaker:
                 communicate = edge_tts.Communicate(text, voice_name, rate=rate_str)
-                sub_maker = edge_tts.SubMaker()
+                sub_maker = CompatSubMaker()
                 with open(voice_file, "wb") as file:
                     async for chunk in communicate.stream():
                         if chunk["type"] == "audio":
                             file.write(chunk["data"])
-                        elif chunk["type"] == "WordBoundary":
+                        elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
                             sub_maker.create_sub(
                                 (chunk["offset"], chunk["duration"]), chunk["text"]
                             )
@@ -1455,104 +1636,73 @@ def gemini_tts(
     Returns:
         SubMaker对象或None
     """
-    import base64
-    import json
     import io
     from pydub import AudioSegment
-    import google.generativeai as genai
-    
+    from google import genai
+    from google.genai import types
+
     try:
-        # 配置Gemini API
         api_key = config.app.get("gemini_api_key", "")
         if not api_key:
             logger.error("Gemini API key is not set")
             return None
-            
-        genai.configure(api_key=api_key)
-        
+
+        client = genai.Client(api_key=api_key)
         logger.info(f"start, voice name: {voice_name}, try: 1")
-        
-        # 使用Gemini TTS API
-        model = genai.GenerativeModel("gemini-2.5-flash-preview-tts")
-        
-        generation_config = {
-            "response_modalities": ["AUDIO"],
-            "speech_config": {
-                "voice_config": {
-                    "prebuilt_voice_config": {
-                        "voice_name": voice_name
-                    }
-                }
-            }
-        }
-        
-        response = model.generate_content(
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash-preview-tts",
             contents=text,
-            generation_config=generation_config
+            config=types.GenerateContentConfig(
+                response_modalities=["AUDIO"],
+                speech_config=types.SpeechConfig(
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                            voice_name=voice_name
+                        )
+                    )
+                ),
+            ),
         )
-        
-        # 检查响应
-        if not response.candidates or not response.candidates[0].content:
-            logger.error("No audio content received from Gemini TTS")
-            return None
-            
-        # 获取音频数据
+
+        # Extract audio bytes from response
         audio_data = None
         for part in response.candidates[0].content.parts:
-            if hasattr(part, 'inline_data') and part.inline_data:
+            if hasattr(part, "inline_data") and part.inline_data:
                 audio_data = part.inline_data.data
                 break
-                
+
         if not audio_data:
-            logger.error("No audio data found in response")
+            logger.error("No audio data found in Gemini TTS response")
             return None
-            
-        # 音频数据已经是原始字节，不需要base64解码
-        if isinstance(audio_data, str):
-            # 如果是字符串，则需要base64解码
-            audio_bytes = base64.b64decode(audio_data)
-        else:
-            # 如果已经是字节，直接使用
-            audio_bytes = audio_data
-        
-        # 尝试不同的音频格式 - Gemini可能返回不同的格式
-        audio_segment = None
-        
-        # Gemini返回Linear PCM格式，按照文档参数解析
-        try:
-            audio_segment = AudioSegment.from_file(
-                io.BytesIO(audio_bytes), 
-                format="raw",
-                frame_rate=24000,  # Gemini TTS默认采样率
-                channels=1,        # 单声道
-                sample_width=2     # 16-bit
-            )
-        except Exception as e:
-            logger.error(f"Failed to load PCM audio: {e}")
-            return None
-        
-        # 导出为MP3格式
-        audio_segment.export(voice_file, format="mp3")
-        
-        logger.info(f"completed, output file: {voice_file}")
-        
-        # 创建SubMaker对象用于字幕
-        sub_maker = SubMaker()
-        audio_duration = len(audio_segment) / 1000.0  # 转换为秒
-        
-        # 将音频长度转换为100纳秒单位（与edge_tts兼容）
-        audio_duration_100ns = int(audio_duration * 10000000)
-        
-        # 使用create_sub方法正确创建字幕项
-        sub_maker.create_sub(
-            (0, audio_duration_100ns), 
-            text
+
+        # Gemini returns raw PCM (24kHz, mono, 16-bit) — convert to MP3
+        audio_segment = AudioSegment.from_file(
+            io.BytesIO(audio_data),
+            format="raw",
+            frame_rate=24000,
+            channels=1,
+            sample_width=2,
         )
-        
+        audio_segment.export(voice_file, format="mp3")
+        logger.info(f"completed, output file: {voice_file}")
+
+        sub_maker = SubMaker()
+        audio_duration = len(audio_segment) / 1000.0
+        audio_duration_100ns = int(audio_duration * 10_000_000)
+
+        chunks = _split_text_into_chunks(text, max_chars=25)
+        if not chunks:
+            chunks = [text]
+        timed = _distribute_timing(chunks, 0, audio_duration_100ns)
+        for start, end, chunk_text in timed:
+            sub_maker.subs.append(chunk_text)
+            sub_maker.offset.append((start, end))
+
         return sub_maker
-        
+
     except ImportError as e:
-        logger.error(f"Missing required package for Gemini TTS: {str(e)}. Please install: pip install pydub")
+        logger.error(f"Missing required package for Gemini TTS: {str(e)}. Please install: pip install pydub google-genai")
         return None
     except Exception as e:
         logger.error(f"Gemini TTS failed, error: {str(e)}")
@@ -1571,91 +1721,162 @@ def _format_text(text: str) -> str:
     return text
 
 
-def create_subtitle(sub_maker: submaker.SubMaker, text: str, subtitle_file: str):
-    """
-    优化字幕文件
-    1. 将字幕文件按照标点符号分割成多行
-    2. 逐行匹配字幕文件中的文本
-    3. 生成新的字幕文件
-    """
+def _contains_thai(text: str) -> bool:
+    """Return True if text contains Thai characters."""
+    return any("\u0e00" <= ch <= "\u0e7f" for ch in text)
 
+
+def _split_thai_into_chunks(text: str, max_chars: int = 25) -> list:
+    """Split Thai text into subtitle chunks using PyThaiNLP word tokenization."""
+    try:
+        from pythainlp.tokenize import word_tokenize
+        words = word_tokenize(text, engine="newmm")
+    except Exception:
+        # Fallback to character-level splitting if PyThaiNLP fails
+        return [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
+
+    chunks = []
+    chunk = ""
+    for word in words:
+        candidate = chunk + word
+        if len(candidate) <= max_chars:
+            chunk = candidate
+        else:
+            if chunk:
+                chunks.append(chunk)
+            # Single word longer than max_chars — split by character
+            if len(word) > max_chars:
+                for j in range(0, len(word), max_chars):
+                    chunks.append(word[j:j + max_chars])
+                chunk = ""
+            else:
+                chunk = word
+    if chunk:
+        chunks.append(chunk)
+    return [c for c in chunks if c.strip()]
+
+
+def _split_text_into_chunks(text: str, max_chars: int = 25) -> list:
+    """Split text into subtitle-sized chunks.
+    Uses PyThaiNLP for Thai text, space-based splitting for other languages."""
+    lines = utils.split_string_by_punctuations(text)
+    chunks = []
+    for line in lines:
+        if len(line) <= max_chars:
+            chunks.append(line)
+        elif _contains_thai(line):
+            chunks.extend(_split_thai_into_chunks(line, max_chars))
+        else:
+            words = line.split(" ")
+            chunk = ""
+            for word in words:
+                candidate = (chunk + " " + word).strip() if chunk else word
+                if len(candidate) <= max_chars:
+                    chunk = candidate
+                else:
+                    if chunk:
+                        chunks.append(chunk)
+                    if len(word) > max_chars:
+                        for j in range(0, len(word), max_chars):
+                            chunks.append(word[j:j + max_chars])
+                        chunk = ""
+                    else:
+                        chunk = word
+            if chunk:
+                chunks.append(chunk)
+    return [c for c in chunks if c.strip()]
+
+
+def _distribute_timing(chunks: list, total_start: int, total_end: int) -> list:
+    """Distribute total timing proportionally across chunks by character count."""
+    total_chars = sum(len(c) for c in chunks)
+    result = []
+    current = total_start
+    for chunk in chunks:
+        ratio = len(chunk) / total_chars if total_chars > 0 else 1 / len(chunks)
+        duration = int((total_end - total_start) * ratio)
+        result.append((current, current + duration, chunk))
+        current += duration
+    return result
+
+
+def create_subtitle(sub_maker: submaker.SubMaker, text: str, subtitle_file: str):
     text = _format_text(text)
 
     def formatter(idx: int, start_time: float, end_time: float, sub_text: str) -> str:
-        """
-        1
-        00:00:00,000 --> 00:00:02,360
-        跑步是一项简单易行的运动
-        """
         start_t = mktimestamp(start_time).replace(".", ",")
         end_t = mktimestamp(end_time).replace(".", ",")
         return f"{idx}\n{start_t} --> {end_t}\n{sub_text}\n"
 
-    start_time = -1.0
-    sub_items = []
-    sub_index = 0
-
-    script_lines = utils.split_string_by_punctuations(text)
-
-    def match_line(_sub_line: str, _sub_index: int):
-        if len(script_lines) <= _sub_index:
-            return ""
-
-        _line = script_lines[_sub_index]
-        if _sub_line == _line:
-            return script_lines[_sub_index].strip()
-
-        _sub_line_ = re.sub(r"[^\w\s]", "", _sub_line)
-        _line_ = re.sub(r"[^\w\s]", "", _line)
-        if _sub_line_ == _line_:
-            return _line_.strip()
-
-        _sub_line_ = re.sub(r"\W+", "", _sub_line)
-        _line_ = re.sub(r"\W+", "", _line)
-        if _sub_line_ == _line_:
-            return _line.strip()
-
-        return ""
-
-    sub_line = ""
-
     try:
-        for _, (offset, sub) in enumerate(zip(sub_maker.offset, sub_maker.subs)):
-            _start_time, end_time = offset
-            if start_time < 0:
-                start_time = _start_time
+        if not sub_maker.offset:
+            logger.warning("sub_maker has no timing data, skipping subtitle")
+            return
 
-            sub = unescape(sub)
-            sub_line += sub
-            sub_text = match_line(sub_line, sub_index)
-            if sub_text:
-                sub_index += 1
-                line = formatter(
-                    idx=sub_index,
-                    start_time=start_time,
-                    end_time=end_time,
-                    sub_text=sub_text,
-                )
-                sub_items.append(line)
-                start_time = -1.0
-                sub_line = ""
+        script_lines = utils.split_string_by_punctuations(text)
+        sub_items = []
 
-        if len(sub_items) == len(script_lines):
-            with open(subtitle_file, "w", encoding="utf-8") as file:
-                file.write("\n".join(sub_items) + "\n")
-            try:
-                sbs = subtitles.file_to_subtitles(subtitle_file, encoding="utf-8")
-                duration = max([tb for ((ta, tb), txt) in sbs])
-                logger.info(
-                    f"completed, subtitle file created: {subtitle_file}, duration: {duration}"
-                )
-            except Exception as e:
-                logger.error(f"failed, error: {str(e)}")
-                os.remove(subtitle_file)
-        else:
-            logger.warning(
-                f"failed, sub_items len: {len(sub_items)}, script_lines len: {len(script_lines)}"
+        # If we have word-level timing (many events matching script lines), use matching
+        if len(sub_maker.subs) >= len(script_lines) and len(script_lines) > 1:
+            start_time = -1.0
+            sub_index = 0
+            sub_line = ""
+
+            def match_line(_sub_line: str, _sub_index: int):
+                if len(script_lines) <= _sub_index:
+                    return ""
+                _line = script_lines[_sub_index]
+                if _sub_line == _line:
+                    return script_lines[_sub_index].strip()
+                _sub_line_ = re.sub(r"[^\w\s]", "", _sub_line)
+                _line_ = re.sub(r"[^\w\s]", "", _line)
+                if _sub_line_ == _line_:
+                    return _line_.strip()
+                _sub_line_ = re.sub(r"\W+", "", _sub_line)
+                _line_ = re.sub(r"\W+", "", _line)
+                if _sub_line_ == _line_:
+                    return _line.strip()
+                return ""
+
+            for _, (offset, sub) in enumerate(zip(sub_maker.offset, sub_maker.subs)):
+                _start_time, end_time = offset
+                if start_time < 0:
+                    start_time = _start_time
+                sub = unescape(sub)
+                sub_line += sub
+                sub_text = match_line(sub_line, sub_index)
+                if sub_text:
+                    sub_index += 1
+                    sub_items.append(formatter(sub_index, start_time, end_time, sub_text))
+                    start_time = -1.0
+                    sub_line = ""
+
+            if len(sub_items) != len(script_lines):
+                # Matching failed, fall through to proportional distribution
+                sub_items = []
+
+        # Proportional distribution: split text into chunks, distribute timing
+        if not sub_items:
+            total_start = sub_maker.offset[0][0]
+            total_end = sub_maker.offset[-1][1]
+            chunks = _split_text_into_chunks(text, max_chars=25)
+            if not chunks:
+                chunks = [text]
+            timed = _distribute_timing(chunks, total_start, total_end)
+            for i, (start, end, chunk) in enumerate(timed):
+                sub_items.append(formatter(i + 1, start, end, chunk))
+
+        with open(subtitle_file, "w", encoding="utf-8") as file:
+            file.write("\n".join(sub_items) + "\n")
+        try:
+            sbs = subtitles.file_to_subtitles(subtitle_file, encoding="utf-8")
+            duration = max([tb for ((ta, tb), txt) in sbs])
+            logger.info(
+                f"completed, subtitle file created: {subtitle_file}, duration: {duration}, lines: {len(sub_items)}"
             )
+        except Exception as e:
+            logger.error(f"failed to validate subtitle: {str(e)}")
+            os.remove(subtitle_file)
 
     except Exception as e:
         logger.error(f"failed, error: {str(e)}")

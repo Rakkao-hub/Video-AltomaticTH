@@ -646,10 +646,12 @@ with middle_panel:
 
         # 添加TTS服务器选择下拉框
         tts_servers = [
+            ("edge-tts", "Edge TTS"),
             ("azure-tts-v1", "Azure TTS V1"),
             ("azure-tts-v2", "Azure TTS V2"),
             ("siliconflow", "SiliconFlow TTS"),
             ("gemini-tts", "Google Gemini TTS"),
+            ("elevenlabs", "ElevenLabs TTS"),
         ]
 
         # 获取保存的TTS服务器，默认为v1
@@ -679,6 +681,8 @@ with middle_panel:
         elif selected_tts_server == "gemini-tts":
             # 获取Gemini TTS的声音列表
             filtered_voices = voice.get_gemini_voices()
+        elif selected_tts_server == "elevenlabs":
+            filtered_voices = voice.get_elevenlabs_voices()
         else:
             # 获取Azure的声音列表
             all_voices = voice.get_all_azure_voices(filter_locals=None)
@@ -690,7 +694,7 @@ with middle_panel:
                     if "V2" in v:
                         filtered_voices.append(v)
                 else:
-                    # V1版本的声音名称中不包含"v2"
+                    # V1版本的声音名称中不包含"v2" (edge-tts and azure-tts-v1)
                     if "V2" not in v:
                         filtered_voices.append(v)
 
@@ -821,6 +825,28 @@ with middle_panel:
             )
 
             config.siliconflow["api_key"] = siliconflow_api_key
+
+        # ElevenLabs API key input
+        if selected_tts_server == "elevenlabs" or (
+            voice_name and voice.is_elevenlabs_voice(voice_name)
+        ):
+            saved_elevenlabs_api_key = config.elevenlabs.get("api_key", "")
+
+            elevenlabs_api_key = st.text_input(
+                "ElevenLabs API Key",
+                value=saved_elevenlabs_api_key,
+                type="password",
+                key="elevenlabs_api_key_input",
+            )
+
+            st.info(
+                "ElevenLabs TTS:\n"
+                "- Get your API key at elevenlabs.io\n"
+                "- Uses eleven_multilingual_v2 model (supports Thai and 30+ languages)\n"
+                "- Speed range: 0.7 – 1.2"
+            )
+
+            config.elevenlabs["api_key"] = elevenlabs_api_key
 
         params.voice_volume = st.selectbox(
             tr("Speech Volume"),
